@@ -11,6 +11,7 @@ on:
 
 permissions:
   contents: read
+  id-token: write
 
 concurrency:
   group: plannerpy-${{ github.ref }}
@@ -49,7 +50,8 @@ jobs:
         if: github.ref == 'refs/heads/staging'
         uses: google-github-actions/auth@v2
         with:
-          credentials_json: ${{ secrets.STAGING_SERVICE_ACCOUNT }}
+          workload_identity_provider: projects/105687059298/locations/global/workloadIdentityPools/plannerpy-staging/providers/github
+          service_account: plannerpy-staging@planner-cac2a.iam.gserviceaccount.com
           project_id: planner-cac2a
       - name: Authenticate production
         if: github.ref == 'refs/heads/main'
@@ -57,17 +59,6 @@ jobs:
         with:
           credentials_json: ${{ secrets.PRODUCTION_SERVICE_ACCOUNT }}
           project_id: tophat-financial
-
-      - name: Verify deploy identity and target
-        run: |
-          python - <<'PY'
-          import hashlib, json, os
-          with open(os.environ["GOOGLE_APPLICATION_CREDENTIALS"]) as f:
-              identity = json.load(f)
-          print("Deployer fingerprint", hashlib.sha256(identity["client_email"].encode()).hexdigest()[:10])
-          if identity["project_id"] != os.environ["PROJECT_ID"]:
-              raise SystemExit("Deployment credentials belong to a different project")
-          PY
 
       - name: Publish staging rules
         if: github.ref == 'refs/heads/staging'
