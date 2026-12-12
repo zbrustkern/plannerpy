@@ -7,6 +7,15 @@ import main
 
 
 class PlanSnapshots(unittest.TestCase):
+    def test_admin_requires_claim_or_verified_whitelisted_address(self):
+        email = main.ADMIN_EMAILS[0]
+        self.assertTrue(main._is_admin({'role': 'admin'}))
+        self.assertTrue(main._is_admin({'email': email, 'email_verified': True}))
+        for token in ({}, {'email': email}, {'email': email, 'email_verified': False},
+                      {'email': 'other@example.com', 'email_verified': True}):
+            self.assertFalse(main._is_admin(token))
+
+
     def test_inline_and_legacy(self):
         ref = Mock()
         self.assertEqual(main._plan_details({'details': {'a': 1}, 'formData': {'a': 2}}, ref), {'a': 1})

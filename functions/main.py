@@ -391,18 +391,23 @@ def fetch_option_chain(req: https_fn.CallableRequest) -> dict:
 
 # --- ADMIN & LICENSING FUNCTIONS ---
 
+ADMIN_EMAILS = ['sentral@gmail.com', 'zeke@tophatfinancial.com']
+
+
+def _is_admin(token):
+    return token.get('role') == 'admin' or (
+        token.get('email_verified') is True and token.get('email') in ADMIN_EMAILS
+    )
+
+
+
 @https_fn.on_call()
 def list_admin_users(req: https_fn.CallableRequest) -> dict:
     if not req.auth:
         raise https_fn.HttpsError(code=https_fn.FunctionsErrorCode.UNAUTHENTICATED,
                                   message='User must be authenticated.')
     
-    # Check if caller has admin role custom claim or is in admin whitelist
-    caller_role = req.auth.token.get('role')
-    caller_email = req.auth.token.get('email', '')
-    admin_emails = ['sentral@gmail.com', 'zeke@tophatfinancial.com']
-    
-    if caller_role != 'admin' and caller_email not in admin_emails:
+    if not _is_admin(req.auth.token):
         raise https_fn.HttpsError(code=https_fn.FunctionsErrorCode.PERMISSION_DENIED,
                                   message='Administrative access required.')
 
@@ -420,7 +425,7 @@ def list_admin_users(req: https_fn.CallableRequest) -> dict:
                 user_role = custom_claims.get('role', 'free')
                 
                 # If email is in admin whitelist, force admin display
-                if email in admin_emails:
+                if user.email_verified and email in ADMIN_EMAILS:
                     user_role = 'admin'
                 
                 # Check user plan count in Firestore
@@ -461,11 +466,7 @@ def update_user_role(req: https_fn.CallableRequest) -> dict:
     if not req.auth:
         raise https_fn.HttpsError(code=https_fn.FunctionsErrorCode.UNAUTHENTICATED, message='Unauthenticated.')
     
-    caller_role = req.auth.token.get('role')
-    caller_email = req.auth.token.get('email', '')
-    admin_emails = ['sentral@gmail.com', 'zeke@tophatfinancial.com']
-    
-    if caller_role != 'admin' and caller_email not in admin_emails:
+    if not _is_admin(req.auth.token):
         raise https_fn.HttpsError(code=https_fn.FunctionsErrorCode.PERMISSION_DENIED, message='Admin required.')
 
     data = req.data or {}
