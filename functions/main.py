@@ -1,3 +1,4 @@
+import math
 from firebase_functions import https_fn, scheduler_fn
 from firebase_admin import initialize_app, firestore, auth as firebase_auth
 import google.cloud.firestore
@@ -247,19 +248,30 @@ def _take_snapshot_for_plan(uid, plan_id, plan_dict, details_data, firestore_cli
     if not details_data or not isinstance(details_data, dict):
         return False
     try:
-        if plan_dict.get('planType') == 'rebalance' and 'assets' in details_data:
+        provenance = {}
+        if plan_dict.get('planType') == 'rebalance' and details_data.get('assets'):
             updated_assets = []
-            for asset in details_data.get('assets', []):
-                if asset.get('type') == 'equity' and asset.get('symbol'):
-                    price = fetch_yahoo_price(asset['symbol'])
-                    if price is not None:
+            complete = True
+            for original in details_data['assets']:
+                asset = dict(original)
+                kind = asset.get('type')
+                if kind in ('equity', 'bond', 'crypto'):
+                    symbol = (asset.get('symbol') or '').strip().upper()
+                    if kind == 'crypto' and symbol and '-' not in symbol:
+                        symbol += '-USD'
+                    price = fetch_yahoo_price(symbol) if symbol else None
+                    if type(price) in (int, float) and math.isfinite(price) and price > 0:
                         asset['price'] = price
+                    else:
+                        complete = False
                 updated_assets.append(asset)
-            details_data['assets'] = updated_assets
+            details_data = {**details_data, 'assets': updated_assets}
+            provenance['historySource'] = 'observed' if complete else 'unspecified'
 
         today_str = datetime.datetime.now().strftime('%Y-%m-%d')
         snapshot_ref = firestore_client.collection(f'users/{uid}/plans/{plan_id}/history').document(today_str)
         snapshot_ref.set({
+            **provenance,
             'timestamp': firestore.SERVER_TIMESTAMP,
             'planType': plan_dict.get('planType'),
             'details': details_data

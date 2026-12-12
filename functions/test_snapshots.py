@@ -45,6 +45,24 @@ class PlanSnapshots(unittest.TestCase):
         self.assertTrue(inspect.unwrap(main.take_snapshot)(request)['success'])
         self.assertEqual(ref.set.call_args.args[0]['details'], {'income': 20})
 
+    @patch.object(main, 'fetch_yahoo_price')
+    def test_multi_asset_quotes_preserve_original_and_label_missing_data(self, quote):
+        db = Mock()
+        details = {'assets': [
+            {'type': kind, 'symbol': symbol, 'price': 10}
+            for kind, symbol in [('crypto', 'btc'), ('bond', 'BND'), ('cash', 'USD'), ('equity', 'VTI')]
+        ]}
+        for last, source in [(float('nan'), 'unspecified'), (100, 'observed')]:
+            quote.reset_mock()
+            quote.side_effect = [200, 70, last]
+            self.assertTrue(main._take_snapshot_for_plan('u', 'p', {'planType': 'rebalance'}, details, db))
+            self.assertEqual([entry.args[0] for entry in quote.call_args_list], ['BTC-USD', 'BND', 'VTI'])
+            saved = db.collection.return_value.document.return_value.set.call_args.args[0]
+            self.assertEqual(saved['historySource'], source)
+            self.assertEqual([a['price'] for a in saved['details']['assets']],
+                             [200, 70, 10, 100 if last == 100 else 10])
+            self.assertEqual([a['price'] for a in details['assets']], [10] * 4)
+
     def test_no_empty_history(self):
         db = Mock()
         self.assertFalse(main._take_snapshot_for_plan('u', 'id', {}, {}, db))
