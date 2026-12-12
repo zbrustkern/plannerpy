@@ -11,6 +11,25 @@ cors = CorsOptions(
     cors_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"]
 )
 
+def _plan_details(plan, reference):
+    """Match Tophat's read order, without migrating documents while reading."""
+    for key in ('details', 'formData'):
+        value = plan.get(key)
+        if isinstance(value, dict) and value:
+            return value
+    legacy = reference.collection('details').document('main').get()
+    return legacy.to_dict() if legacy.exists else {}
+
+
+def _merge_details(current, patch):
+    merged = dict(current)
+    for key, value in patch.items():
+        if isinstance(value, dict) and isinstance(merged.get(key), dict):
+            value = _merge_details(merged[key], value)
+        merged[key] = value
+    return merged
+
+
 # Generic Plan CRUD operations
 # Commenting to test push
 
@@ -31,6 +50,7 @@ def create_plan(req: https_fn.CallableRequest) -> dict:
         'planName': data.get('planName', 'Untitled Plan'),
         'planType': data['planType'],
         'formData': data.get('formData', {}),
+        'membership': 'standalone',
         'createdAt': firestore.SERVER_TIMESTAMP,
         'lastUpdated': firestore.SERVER_TIMESTAMP
     }
@@ -39,13 +59,10 @@ def create_plan(req: https_fn.CallableRequest) -> dict:
 
     try:
         doc_ref = firestore_client.collection(f'users/{uid}/plans').document()
+        if 'details' in data:
+            plan_data['details'] = data['details']
         doc_ref.set(plan_data)
         
-        # Save plan-specific details to subcollection
-        if 'details' in data:
-            details_ref = doc_ref.collection('details').document('main')
-            details_ref.set(data['details'])
-
         return {'success': True, 'message': 'Plan created successfully.', 'planId': doc_ref.id}
     except Exception as e:
         print(f"Error creating plan: {str(e)}")
@@ -79,11 +96,7 @@ def read_plan(req: https_fn.CallableRequest) -> dict:
 
         plan_data = doc.to_dict()
         
-        # Get plan-specific details
-        details_ref = doc_ref.collection('details').document('main')
-        details_doc = details_ref.get()
-        if details_doc.exists:
-            plan_data['details'] = details_doc.to_dict()
+        plan_data['details'] = _plan_details(plan_data, doc_ref)
 
         return {'success': True, 'plan': plan_data}
     except Exception as e:
@@ -114,12 +127,18 @@ def update_plan(req: https_fn.CallableRequest) -> dict:
 
     try:
         doc_ref = firestore_client.collection(f'users/{uid}/plans').document(plan_id)
-        doc_ref.update(plan_data)
-
-        # Update plan-specific details
         if 'details' in data:
-            details_ref = doc_ref.collection('details').document('main')
-            details_ref.set(data['details'], merge=True)
+            # Keep partial updates in the authoritative location for legacy callers.
+            snapshot = doc_ref.get()
+            if not snapshot.exists:
+                return {'success': False, 'message': 'Plan not found.'}
+            current = _plan_details(snapshot.to_dict(), doc_ref)
+            plan_data['details'] = _merge_details(current, data['details'])
+            # Reject the stale read if someone edited this plan during the merge.
+            option = firestore_client.write_option(last_update_time=snapshot.update_time)
+            doc_ref.update(plan_data, option=option)
+        else:
+            doc_ref.update(plan_data)
 
         return {'success': True, 'message': 'Plan updated successfully.'}
     except Exception as e:
@@ -176,16 +195,14 @@ def list_plans(req: https_fn.CallableRequest) -> dict:
             if last_updated and hasattr(last_updated, 'isoformat'):
                 last_updated = last_updated.isoformat()
             
-            # Fetch details subcollection
-            details_ref = firestore_client.collection(f'users/{uid}/plans/{plan.id}/details').document('main')
-            details_doc = details_ref.get()
-            details_data = details_doc.to_dict() if details_doc.exists else {}
+            details_data = _plan_details(plan_dict, plan.reference)
 
             plans_list.append({
                 'id': plan.id,
                 'planName': plan_dict.get('planName'),
                 'planType': plan_dict.get('planType'),
                 'details': details_data,
+                **{key: plan_dict[key] for key in ('membership', 'sourcePlanId') if key in plan_dict},
                 'lastUpdated': last_updated
             })
         return {'success': True, 'plans': plans_list}
@@ -227,6 +244,8 @@ def fetch_quote(req: https_fn.CallableRequest) -> dict:
     return {'success': True, 'price': price}
 
 def _take_snapshot_for_plan(uid, plan_id, plan_dict, details_data, firestore_client):
+    if not details_data or not isinstance(details_data, dict):
+        return False
     try:
         if plan_dict.get('planType') == 'rebalance' and 'assets' in details_data:
             updated_assets = []
@@ -269,10 +288,10 @@ def take_snapshot(req: https_fn.CallableRequest) -> dict:
         if not doc.exists:
             return {'success': False, 'message': 'Plan not found.'}
         
-        details_doc = doc_ref.collection('details').document('main').get()
-        details_data = details_doc.to_dict() if details_doc.exists else {}
-
-        _take_snapshot_for_plan(uid, plan_id, doc.to_dict(), details_data, firestore_client)
+        plan = doc.to_dict()
+        details = _plan_details(plan, doc_ref)
+        if not _take_snapshot_for_plan(uid, plan_id, plan, details, firestore_client):
+            return {'success': False, 'message': 'Snapshot unavailable. Check plan details and retry.'}
         return {'success': True, 'message': 'Snapshot taken successfully.'}
     except Exception as e:
         raise https_fn.HttpsError(code=https_fn.FunctionsErrorCode.INTERNAL,
@@ -281,18 +300,19 @@ def take_snapshot(req: https_fn.CallableRequest) -> dict:
 @scheduler_fn.on_schedule(schedule="0 0 1 * *")
 def monthly_snapshot(event: scheduler_fn.ScheduledEvent) -> None:
     firestore_client = firestore.client()
-    users_ref = firestore_client.collection('users')
-    
-    for user_doc in users_ref.stream():
-        uid = user_doc.id
-        plans = firestore_client.collection(f'users/{uid}/plans').stream()
-        for plan in plans:
-            try:
-                details_doc = firestore_client.collection(f'users/{uid}/plans/{plan.id}/details').document('main').get()
-                details_data = details_doc.to_dict() if details_doc.exists else {}
-                _take_snapshot_for_plan(uid, plan.id, plan.to_dict(), details_data, firestore_client)
-            except Exception as e:
-                print(f"Error processing plan {plan.id} for user {uid}: {e}")
+    # Client saves can create a subcollection without a parent user document.
+    for plan in firestore_client.collection_group('plans').stream():
+        parts = plan.reference.path.split('/')
+        if len(parts) != 4 or parts[0] != 'users' or parts[2] != 'plans':
+            continue
+        try:
+            data = plan.to_dict()
+            if data.get('membership') == 'variant':
+                continue
+            details = _plan_details(data, plan.reference)
+            _take_snapshot_for_plan(parts[1], plan.id, data, details, firestore_client)
+        except Exception as e:
+            print(f"Error processing plan {plan.id}: {e}")
 
 @https_fn.on_call()
 def fetch_historical_prices(req: https_fn.CallableRequest) -> dict:
